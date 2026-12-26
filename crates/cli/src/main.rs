@@ -1,7 +1,7 @@
 use bluezdualpair_core::change::{self, Action, Backup, Changed, Request, Target};
 use bluezdualpair_core::reply::{Answer, Reply};
 use bluezdualpair_core::scan::{self, Reason, Report, Status};
-use bluezdualpair_core::{Error, Mac};
+use bluezdualpair_core::{Error, Mac, startup};
 use std::fmt::Write;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -23,6 +23,11 @@ Usage: bluezdualpair <command> [--json]
   restore ID [ADDRESS]   Put the keys of a backup back, or only the key of one device.
                          Bluetooth restarts.
   delete ID ADDRESS      Remove the old key of one device from a backup.
+  startup on             Copy new Windows keys every time the computer starts, before
+                         Bluetooth runs. Off unless you turn it on.
+      --windows NAME     The same as with sync.
+  startup off            Stop doing that.
+  startup run            What the service does. Not meant for the terminal.
 
       --keep NUMBER      With sync and restore: keep only this many backups of each
                          device and remove the older ones.
@@ -65,6 +70,9 @@ enum Task {
     Backups,
     Restore(String, Option<Mac>),
     Delete(String, Mac),
+    Startup(Option<String>),
+    NoStartup,
+    RunStartup,
 }
 
 struct Command {
@@ -112,8 +120,11 @@ fn arguments() -> Result<Option<(bool, Command)>, String> {
     let address =
         |text: &&str| Mac::parse(text).ok_or(format!("'{text}' is not a Bluetooth address"));
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    if (force || windows.is_some()) && words.first() != Some(&"sync") {
-        return Err("--force and --windows only work with sync".into());
+    if force && words.first() != Some(&"sync") {
+        return Err("--force only works with sync".into());
+    }
+    if windows.is_some() && !matches!(words.as_slice(), ["sync", ..] | ["startup", "on"]) {
+        return Err("--windows only works with sync and startup on".into());
     }
     if keep.is_some() && !matches!(words.as_slice(), ["sync", ..] | ["restore", _, ..]) {
         return Err("--keep only works with sync and restore".into());
@@ -130,6 +141,9 @@ fn arguments() -> Result<Option<(bool, Command)>, String> {
         ["restore", id] => Task::Restore((*id).to_owned(), None),
         ["restore", id, device] => Task::Restore((*id).to_owned(), Some(address(device)?)),
         ["delete", id, device] => Task::Delete((*id).to_owned(), address(device)?),
+        ["startup", "on"] => Task::Startup(windows),
+        ["startup", "off"] => Task::NoStartup,
+        ["startup", "run"] => Task::RunStartup,
         [command, ..] => {
             return Err(format!(
                 "'{command}' is no command or has the wrong arguments. Try --help."
@@ -164,6 +178,25 @@ fn run(json: bool, Command { task, keep }: Command) -> Result<(), Error> {
             change::delete(id, *device)?;
             (None, format!("Removed the old key of {device}\n"))
         }
+        Task::Startup(windows) => {
+            startup::turn_on(windows.as_deref())?;
+            let text = "New Windows keys are copied from the next start on\n";
+            (None, text.into())
+        }
+        Task::NoStartup => {
+            startup::turn_off()?;
+            (None, "Keys are no longer copied at startup\n".into())
+        }
+        Task::RunStartup => match startup::run() {
+            Ok(Some(changed)) => {
+                let text = done(&changed, Action::Startup);
+                (Some(changed), text)
+            }
+            Ok(None) => (None, "No new Windows keys\n".into()),
+            // Nothing is broken when Windows can't be used today.
+            Err(Error::Refused(reason)) => (None, format!("Nothing was changed: {reason}\n")),
+            Err(error) => return Err(error),
+        },
     };
     // The keys are already in place, so a problem here must not look like a failed sync.
     if let Some(Err(error)) = changed.as_ref().and(keep).map(change::prune) {
@@ -174,6 +207,7 @@ fn run(json: bool, Command { task, keep }: Command) -> Result<(), Error> {
             changed,
             report: scan::scan()?,
             backups: change::list_backups()?,
+            startup: startup::is_on(),
         }));
     } else {
         print!("{text}");
@@ -201,7 +235,7 @@ fn finish_even_if_interrupted() -> Result<(), Error> {
 
 fn done(changed: &Changed, action: Action) -> String {
     let what = match action {
-        Action::Sync => "Copied the Windows key of",
+        Action::Sync | Action::Startup => "Copied the Windows key of",
         Action::Restore => "Put back the old key of",
     };
     let mut out = String::new();

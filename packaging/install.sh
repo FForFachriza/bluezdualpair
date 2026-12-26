@@ -15,9 +15,12 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 if [ "${1:-}" = --remove ]; then
+    systemctl disable --quiet bluezdualpair.service 2>/dev/null || true
     rm -f /usr/bin/bluezdualpair /usr/bin/bluezdualpair-gui \
         "/usr/share/polkit-1/actions/$policy" \
-        /usr/share/applications/bluezdualpair.desktop
+        /usr/share/applications/bluezdualpair.desktop \
+        /usr/lib/systemd/system/bluezdualpair.service
+    systemctl daemon-reload
     echo "Removed. Old keys are still in /var/lib/bluezdualpair/backups."
     exit 0
 fi
@@ -34,4 +37,7 @@ install -Dm755 "$built/bluezdualpair" /usr/bin/bluezdualpair
 install -Dm755 "$built/bluezdualpair-gui" /usr/bin/bluezdualpair-gui
 install -Dm644 "$here/$policy" "/usr/share/polkit-1/actions/$policy"
 install -Dm644 "$here/bluezdualpair.desktop" /usr/share/applications/bluezdualpair.desktop
+# Only makes the service known. It stays off until you turn it on in Settings.
+install -Dm644 "$here/bluezdualpair.service" /usr/lib/systemd/system/bluezdualpair.service
+systemctl daemon-reload
 echo "Installed. Open BluezDualPair from your app menu."

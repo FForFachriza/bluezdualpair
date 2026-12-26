@@ -46,12 +46,14 @@ pub enum Job {
     Sync(Vec<Target>),
     Restore(String, Target),
     Delete(String, Target),
+    /// Turns the sync at startup on or off.
+    Startup(bool),
 }
 
 impl Job {
     pub fn changes(&self, target: Target) -> bool {
         match self {
-            Self::Scan | Self::Delete(..) => false,
+            Self::Scan | Self::Delete(..) | Self::Startup(_) => false,
             Self::Sync(targets) => targets.contains(&target),
             Self::Restore(_, restored) => *restored == target,
         }
@@ -213,6 +215,10 @@ impl App {
         self.windows().is_some_and(|windows| windows.hibernated)
     }
 
+    pub fn startup(&self) -> Option<bool> {
+        self.answer.as_ref()?.startup
+    }
+
     /// The devices "Sync all" is about.
     pub fn differing(&self) -> Vec<Target> {
         self.devices()
@@ -278,6 +284,14 @@ impl App {
             Job::Delete(id, target) => {
                 vec!["delete".into(), id.clone(), target.device.to_string()]
             }
+            Job::Startup(true) => {
+                let mut words = vec!["startup".to_owned(), "on".into()];
+                if let Some(windows) = self.windows() {
+                    words.extend(["--windows".into(), windows.name()]);
+                }
+                words
+            }
+            Job::Startup(false) => vec!["startup".into(), "off".into()],
         };
         if matches!(job, Job::Sync(_) | Job::Restore(..)) && self.settings.keep > 0 {
             words.extend(["--keep".into(), self.settings.keep.to_string()]);
@@ -401,6 +415,10 @@ impl App {
         self.selected = None;
         self.select_something();
         self.save(cx);
+        // The service at startup has to use the same Windows.
+        if self.startup() == Some(true) {
+            self.start(Job::Startup(true), cx);
+        }
     }
 
     fn save(&self, cx: &mut Context<Self>) {

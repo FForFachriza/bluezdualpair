@@ -2,12 +2,12 @@
 
 use super::devices::kind_icon;
 use super::{Look, heading, icon, panel, paragraph, picture, row_color, row_corners, strong, text};
-use crate::app::{App, Ask, Job, Note};
+use crate::app::{App, Ask, Job};
 use crate::key::{Teeth, strip};
 use crate::text::{Text, fill};
 use bluezdualpair_core::change::{Action, Saved};
 use chrono::{DateTime, Datelike, Local, NaiveDate};
-use gpui::{Context, Div, Role, SharedString, Stateful, div, prelude::*, px};
+use gpui::{Context, Div, SharedString, Stateful, div, prelude::*, px};
 use gpui_material::{Icon, IconButton};
 
 /// One old key of one device.
@@ -23,26 +23,8 @@ impl App {
         let t = self.text();
         let mut page = panel(look)
             .child(heading(look, t.old_keys))
-            .child(paragraph(look, t.old_keys_body).pt(px(8.0)));
-        let said = match &self.note {
-            Some(Note::Cancelled) => Some(t.cancelled.to_owned()),
-            Some(Note::Restored(name)) => Some(fill(t.restored, "name", name)),
-            _ => None,
-        };
-        if let Some(words) = said {
-            page = page.child(
-                strong(16.0, 24.0, look.colors.text)
-                    .id("said")
-                    .role(Role::Status)
-                    .pt(px(16.0))
-                    .child(words),
-            );
-        }
-        if let Some(failure) = self.failure(look) {
-            page = page
-                .child(div().pt(px(24.0)).child(failure))
-                .children(self.failure_actions(look, cx).map(|row| row.pt(px(20.0))));
-        }
+            .child(paragraph(look, t.old_keys_body).pt(px(8.0)))
+            .children(self.outcome(look, cx));
         let entries = self.entries();
         if entries.is_empty() {
             return self.scrolling(
@@ -124,6 +106,7 @@ impl App {
         let made = fill(
             match entry.before {
                 Some(Action::Sync) => t.before_sync,
+                Some(Action::Startup) => t.before_startup,
                 Some(Action::Restore) => t.before_restore,
                 None => t.made_at,
             },

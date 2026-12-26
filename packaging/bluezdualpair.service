@@ -1,0 +1,35 @@
+[Unit]
+Description=Copy new Bluetooth keys from Windows
+Documentation=https://github.com/FForFachriza/bluezdualpair
+# Bluetooth reads its keys once, when it starts. It also starts when this fails.
+Before=bluetooth.service
+ConditionPathIsDirectory=/var/lib/bluetooth
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/bluezdualpair startup run
+# Bluetooth waits for this, so it must not take long.
+TimeoutStartSec=30
+
+# It reads raw partitions and writes to these two folders, nothing else.
+StateDirectory=bluezdualpair
+StateDirectoryMode=0700
+ReadWritePaths=-/var/lib/bluetooth
+ProtectSystem=strict
+ProtectHome=true
+DevicePolicy=closed
+DeviceAllow=block-* r
+CapabilityBoundingSet=
+NoNewPrivileges=true
+PrivateNetwork=true
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+MemoryDenyWriteExecute=true
+RestrictNamespaces=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

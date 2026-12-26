@@ -187,6 +187,7 @@ impl App {
         };
         let (title, body) = match (trouble.kind, job) {
             (Kind::Denied, _) => (t.denied_title, t.denied_body.to_owned()),
+            (_, Job::Startup(_)) => (t.startup_failed, String::new()),
             (Kind::RolledBack, _) => (t.write_failed, t.rolled_back.to_owned()),
             (Kind::Service, _) => (t.service_failed, t.service_body.to_owned()),
             (_, Job::Scan) => (t.scan_failed, String::new()),
@@ -204,6 +205,34 @@ impl App {
             title,
             body.trim().to_owned(),
         ))
+    }
+
+    /// The last job on a page that isn't about one device: how it ended, if there is
+    /// something to say.
+    fn outcome(&self, look: Look, cx: &mut Context<Self>) -> Option<Div> {
+        let t = self.text();
+        let words = match &self.note {
+            Some(Note::Cancelled) => t.cancelled.to_owned(),
+            Some(Note::Restored(name)) => fill(t.restored, "name", name),
+            _ => {
+                let failure = self.failure(look)?;
+                let actions = self.failure_actions(look, cx);
+                return Some(
+                    div()
+                        .pt(px(24.0))
+                        .child(failure)
+                        .children(actions.map(|row| row.pt(px(20.0)))),
+                );
+            }
+        };
+        Some(
+            div().pt(px(16.0)).child(
+                strong(16.0, 24.0, look.colors.text)
+                    .id("said")
+                    .role(Role::Status)
+                    .child(words),
+            ),
+        )
     }
 
     fn failure_actions(&self, look: Look, cx: &mut Context<Self>) -> Option<Div> {

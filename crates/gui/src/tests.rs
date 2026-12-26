@@ -231,6 +231,36 @@ fn settings_change_what_is_kept_and_which_windows_is_used(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn startup_is_off_until_it_is_turned_on(cx: &mut TestAppContext) {
+    let mut test = Test::new("two", WIDE, cx);
+    test.click("page Settings");
+    assert_eq!(test.read(App::startup), Some(false));
+    // A choice of Windows alone doesn't ask for a password.
+    test.press("partition");
+    test.click("choice sda2");
+    assert_eq!(test.calls(), ["scan"]);
+    test.press("startup");
+    assert_eq!(test.read(App::startup), Some(true));
+    assert_eq!(test.calls()[1], "startup on --windows sda2");
+    // The service follows the choice once it is on.
+    test.press("partition");
+    test.click("choice nvme0n1p3");
+    assert_eq!(test.calls()[2], "startup on --windows nvme0n1p3");
+    test.press("startup");
+    assert_eq!(test.read(App::startup), Some(false));
+    assert_eq!(test.calls()[3], "startup off");
+}
+
+#[gpui::test]
+fn without_a_password_startup_stays_off(cx: &mut TestAppContext) {
+    let mut test = Test::new("cancelled", WIDE, cx);
+    test.click("page Settings");
+    test.press("startup");
+    assert_eq!(test.read(App::startup), Some(false));
+    assert_eq!(test.read(|app| app.note.clone()), Some(Note::Cancelled));
+}
+
+#[gpui::test]
 fn everything_works_with_the_keyboard(cx: &mut TestAppContext) {
     let mut test = Test::new("differ", WIDE, cx);
     // Three pages, scan again, sync both, then the devices.

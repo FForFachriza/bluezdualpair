@@ -27,7 +27,7 @@ Design read: a desktop utility for people who dual boot Linux and Windows, in a 
 - The pairing order page also opens from "Show pairing order". In that case its text leaves out "No device is paired in both systems yet".
 - Syncing takes less than a second plus the time to type the password. So the syncing state is one heading with a loading indicator, not the drawn list of steps.
 - "Choose a folder" is gone from "Windows not found". Every connected NTFS partition is searched already.
-- "Sync at startup" is not in Settings until the boot service exists.
+- "Sync at startup" is off by default. The drawn switch is on only to show both states. The row is missing when the service is not installed.
 - The partition and the backup limit are picked in a dialog with rows. Deleting a backup asks first.
 - Added in the build: a page for when the password was not given, and keys that are missing in Linux.
 - Content stops growing at 1200 px and stays centred, so large screens don't pull it apart.

@@ -18,6 +18,9 @@ pub struct Answer {
     pub changed: Option<Changed>,
     pub report: Report,
     pub backups: Vec<Backup>,
+    /// Whether keys are synced when the computer starts. `None` when the service for it
+    /// is not installed.
+    pub startup: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

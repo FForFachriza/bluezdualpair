@@ -28,12 +28,16 @@ pub struct Systemd;
 
 impl Systemd {
     fn run(action: &str) -> Result<()> {
+        Self::run_for(action, "bluetooth.service")
+    }
+
+    pub(crate) fn run_for(action: &str, unit: &str) -> Result<()> {
         let fail = |detail: String| Error::Service {
-            action: action.to_owned(),
+            action: format!("{action} {unit}"),
             detail,
         };
         let output = Command::new("/usr/bin/systemctl")
-            .args([action, "bluetooth.service"])
+            .args([action, unit])
             .output()
             .map_err(|e| fail(e.to_string()))?;
         if output.status.success() {
@@ -60,7 +64,12 @@ impl Service for Systemd {
     }
 
     fn start(&mut self) -> Result<()> {
-        Self::run("start")
+        // systemd refuses a service that was started five times in ten seconds. After a few
+        // quick changes in a row that would leave Bluetooth off.
+        Self::run("start").or_else(|_| {
+            Self::run("reset-failed")?;
+            Self::run("start")
+        })
     }
 }
 
@@ -99,6 +108,8 @@ pub struct Saved {
 #[serde(rename_all = "kebab-case")]
 pub enum Action {
     Sync,
+    /// A sync while the computer was starting.
+    Startup,
     Restore,
 }
 
@@ -108,13 +119,14 @@ impl Action {
     fn word(self) -> &'static str {
         match self {
             Self::Sync => "sync",
+            Self::Startup => "startup",
             Self::Restore => "restore",
         }
     }
 
     fn read(backup: &Path) -> Option<Self> {
         let word = fs::read_to_string(backup.join(Self::FILE)).ok()?;
-        [Self::Sync, Self::Restore]
+        [Self::Sync, Self::Startup, Self::Restore]
             .into_iter()
             .find(|action| action.word() == word.trim())
     }
@@ -151,37 +163,37 @@ impl Default for Paths {
 pub fn apply(request: &Request) -> Result<Option<Changed>> {
     let paths = Paths::default();
     let linux = bluez::read_pairings(&paths.bluez)?;
-    let (mut found, _) = scan::find_windows()?;
-    let name = |windows: &scan::Found| scan::partition_name(&windows.partition.device);
-    match &request.windows {
-        Some(wanted) => found.retain(|windows| name(windows) == *wanted),
-        None => found.retain(|windows| !windows.pairings.is_empty()),
-    }
-    let windows = match (found.as_slice(), &request.windows) {
-        ([one], _) => one,
-        ([], Some(wanted)) => {
-            return Err(Error::Refused(format!(
-                "there is no readable Windows on {wanted}"
-            )));
-        }
-        ([], None) => {
-            return Err(Error::Refused(
-                "no readable Windows with Bluetooth pairings was found".into(),
-            ));
-        }
-        (many, _) => {
-            let names: Vec<_> = many.iter().map(name).collect();
-            return Err(Error::Refused(format!(
-                "there is more than one Windows with Bluetooth pairings. Choose one with --windows ({})",
-                names.join(", ")
-            )));
-        }
-    };
+    let windows = one_windows(scan::find_windows()?.0, request.windows.as_deref())?;
     let keys = choose(&windows.pairings, &linux, &request.only, request.force)?;
     if keys.is_empty() {
         return Ok(None);
     }
     change(&paths, &mut Systemd, Action::Sync, &keys).map(Some)
+}
+
+/// The Windows on this partition, or the only one that has paired something.
+pub(crate) fn one_windows(
+    mut found: Vec<scan::Found>,
+    wanted: Option<&str>,
+) -> Result<scan::Found> {
+    let name = |windows: &scan::Found| scan::partition_name(&windows.partition.device);
+    match wanted {
+        Some(wanted) => found.retain(|windows| name(windows) == wanted),
+        None => found.retain(|windows| !windows.pairings.is_empty()),
+    }
+    if found.len() > 1 {
+        let names: Vec<_> = found.iter().map(name).collect();
+        return Err(Error::Refused(format!(
+            "there is more than one Windows with Bluetooth pairings. Choose one with --windows ({})",
+            names.join(", ")
+        )));
+    }
+    found.pop().ok_or_else(|| {
+        Error::Refused(match wanted {
+            Some(wanted) => format!("there is no readable Windows on {wanted}"),
+            None => "no readable Windows with Bluetooth pairings was found".into(),
+        })
+    })
 }
 
 fn choose(
@@ -453,10 +465,42 @@ fn change_stopped(
             rollback,
         });
     }
+    for ((target, key), (_, _, old, _)) in keys.iter().zip(&files) {
+        // Only the sync at startup reads this. The keys are in place, so a problem here
+        // must not look like a failed change.
+        let _ = match action {
+            Action::Sync | Action::Startup => remember(paths, *target, key),
+            // What a restore replaces is the Windows key, unless an earlier one is known.
+            Action::Restore if remembered(paths, *target).is_none() => parse_info(old)
+                .link_key
+                .map_or(Ok(()), |key| remember(paths, *target, &key)),
+            Action::Restore => Ok(()),
+        };
+    }
     Ok(Changed {
         backup: id,
         devices: keys.iter().map(|(target, _)| *target).collect(),
     })
+}
+
+/// The Windows key this program last put into Linux. If Windows still has the same one,
+/// a different key in Linux is there on purpose.
+pub(crate) fn remembered(paths: &Paths, target: Target) -> Option<Secret> {
+    Secret::from_hex(&fs::read_to_string(memory_path(paths, target)).ok()?)
+}
+
+pub(crate) fn remember(paths: &Paths, target: Target, key: &Secret) -> Result<()> {
+    let path = memory_path(paths, target);
+    private_dir(path.parent().unwrap_or(&paths.own))?;
+    write(&path, &key.to_hex())
+}
+
+fn memory_path(paths: &Paths, target: Target) -> PathBuf {
+    paths
+        .own
+        .join("copied")
+        .join(target.adapter.to_string())
+        .join(target.device.to_string())
 }
 
 /// Any program that talks to Bluetooth can make D-Bus start the service again in the
@@ -505,7 +549,7 @@ fn read(path: &Path) -> Result<String> {
     fs::read_to_string(path).map_err(|e| Error::io(path.display(), e))
 }
 
-fn private_dir(path: &Path) -> Result<()> {
+pub(crate) fn private_dir(path: &Path) -> Result<()> {
     DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -514,7 +558,7 @@ fn private_dir(path: &Path) -> Result<()> {
 }
 
 /// Replaces the file in one step, so a power cut leaves either the old or the new one.
-fn write(path: &Path, content: &str) -> Result<()> {
+pub(crate) fn write(path: &Path, content: &str) -> Result<()> {
     let temporary = path.with_extension("bluezdualpair");
     let replace = || {
         let _ = fs::remove_file(&temporary);

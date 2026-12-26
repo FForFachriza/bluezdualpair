@@ -8,6 +8,7 @@ pub mod key;
 pub mod partition;
 pub mod reply;
 pub mod scan;
+pub mod startup;
 pub mod windows;
 
 pub use key::{Mac, Secret};
@@ -32,7 +33,7 @@ pub enum Error {
     Hive(String),
     #[error("{0}")]
     Refused(String),
-    #[error("systemctl {action} bluetooth.service failed: {detail}")]
+    #[error("systemctl {action} failed: {detail}")]
     Service { action: String, detail: String },
     #[error("{cause}. {rollback}")]
     RolledBack { cause: Box<Error>, rollback: String },

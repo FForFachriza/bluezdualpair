@@ -90,7 +90,7 @@ mod tests {
 
     #[test]
     fn answers_and_failures() {
-        let good = br#"{"ok":{"changed":null,"report":{"windows":[],"skipped":[]},"backups":[]}}"#;
+        let good = br#"{"ok":{"changed":null,"report":{"windows":[],"skipped":[]},"backups":[],"startup":null}}"#;
         assert!(understand(Some(0), good, "").is_ok());
         let kind = |code, output: &[u8], errors| understand(code, output, errors).unwrap_err().kind;
         let failed = br#"{"error":{"kind":"rolled-back","message":"x"}}"#;

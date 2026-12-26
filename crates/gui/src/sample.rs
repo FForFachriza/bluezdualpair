@@ -103,6 +103,7 @@ pub fn answer(scene: &str) -> Answer {
                 changed: None,
                 report,
                 backups,
+                startup: Some(false),
             };
         }
         "order" => {
@@ -127,6 +128,7 @@ pub fn answer(scene: &str) -> Answer {
         changed: None,
         report,
         backups,
+        startup: Some(false),
     }
 }
 
@@ -147,7 +149,7 @@ pub fn helper(scene: &str, calls: Arc<Mutex<Vec<String>>>) -> Helper {
         };
         match (scene.as_str(), words[0]) {
             ("locked", _) => return fail(Trouble::Cancelled, ""),
-            ("cancelled", "sync" | "restore") => return fail(Trouble::Cancelled, ""),
+            ("cancelled", "sync" | "restore" | "startup") => return fail(Trouble::Cancelled, ""),
             ("denied", _) => return fail(Trouble::Denied, "Not authorized"),
             ("error", "sync" | "restore") => {
                 return fail(
@@ -185,6 +187,7 @@ pub fn helper(scene: &str, calls: Arc<Mutex<Vec<String>>>) -> Helper {
         match words.as_slice() {
             ["sync", devices @ ..] => change(devices, Status::Match, Action::Sync),
             ["restore", _, device, ..] => change(&[*device], Status::Differ, Action::Restore),
+            ["startup", on, ..] => state.startup = Some(*on == "on"),
             ["delete", id, _] => state.backups.retain(|backup| backup.id != *id),
             _ => {}
         }

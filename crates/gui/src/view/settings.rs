@@ -1,9 +1,10 @@
 //! The few things to choose.
 
 use super::{Look, heading, icon, panel, picture, row_color, row_corners, strong, text};
-use crate::app::{App, Ask};
+use crate::app::{App, Ask, Job};
 use crate::text::{Language, fill};
 use gpui::{Context, Div, IntoElement, Role, SharedString, Stateful, div, prelude::*, px};
+use gpui_material::{Icon, LoadingIndicator, Switch};
 
 impl App {
     pub(super) fn settings_page(&self, look: Look, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -31,6 +32,10 @@ impl App {
             .on_activate(Self::call(cx, |this, window, cx| {
                 this.open_dialog(Ask::Limit, window, cx)
             }));
+        let startup = self
+            .startup()
+            .map(|on| (t.startup, self.startup_switch(on, cx)));
+        let first = startup.is_none();
         let source = if self.system_colours {
             t.colours_system
         } else {
@@ -40,11 +45,15 @@ impl App {
         self.scrolling(
             panel(look)
                 .child(heading(look, t.settings))
+                .children(self.outcome(look, cx))
                 .child(
                     group()
+                        .children(startup.map(|(title, switch)| {
+                            row(look, (true, false), title, t.startup_body, Some(switch))
+                        }))
                         .child(row(
                             look,
-                            (true, false),
+                            (first, false),
                             t.partition,
                             partition,
                             change_partition,
@@ -69,6 +78,27 @@ impl App {
                         )),
                 ),
         )
+    }
+
+    fn startup_switch(&self, on: bool, cx: &mut Context<Self>) -> Div {
+        let this = cx.entity();
+        let working = matches!(self.busy, Some(Job::Startup(_)));
+        div()
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .when(working, |row| {
+                row.child(LoadingIndicator::new("working", self.text().startup).size(px(32.0)))
+            })
+            .child(
+                Switch::new("startup", self.text().startup, on)
+                    .show_label(false)
+                    .checked_icon(Icon::svg_data(icon!("check")))
+                    .disabled(self.busy.is_some())
+                    .on_change(move |on, _, cx| {
+                        this.update(cx, |this, cx| this.start(Job::Startup(on), cx))
+                    }),
+            )
     }
 
     fn languages(&self, look: Look, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -129,7 +159,11 @@ fn row(
     let words = div()
         .min_w_0()
         .child(strong(16.0, 24.0, look.colors.text).child(title))
-        .child(text(14.0, 20.0, look.colors.text_soft).child(body.into()));
+        .child(
+            text(14.0, 20.0, look.colors.text_soft)
+                .max_w(px(600.0))
+                .child(body.into()),
+        );
     let row = row_corners(div(), first, last)
         .flex()
         .gap(px(12.0))
