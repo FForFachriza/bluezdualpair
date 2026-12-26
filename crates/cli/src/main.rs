@@ -1,8 +1,7 @@
-use bluezdualpair_core::Mac;
-use bluezdualpair_core::change::{self, Backup, Changed, Target};
+use bluezdualpair_core::change::{self, Action, Backup, Changed, Request, Target};
+use bluezdualpair_core::reply::{Answer, Reply};
 use bluezdualpair_core::scan::{self, Reason, Report, Status};
-use serde::Serialize;
-use std::ffi::OsString;
+use bluezdualpair_core::{Error, Mac};
 use std::fmt::Write;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -18,8 +17,15 @@ Usage: bluezdualpair <command> [--json]
   sync [ADDRESS]...      Copy keys from Windows to Linux, for all devices whose keys
                          differ or only for these. Bluetooth restarts.
       --force            Also copy a key that looks older than the Linux pairing.
-  restore                List the backups. Every sync makes one.
-  restore ID             Put the keys of a backup back. Bluetooth restarts.
+      --windows NAME     Use the Windows on this partition, such as nvme0n1p3. Only
+                         needed when there is more than one.
+  restore                List the backups. Every sync and restore makes one.
+  restore ID [ADDRESS]   Put the keys of a backup back, or only the key of one device.
+                         Bluetooth restarts.
+  delete ID ADDRESS      Remove the old key of one device from a backup.
+
+      --keep NUMBER      With sync and restore: keep only this many backups of each
+                         device and remove the older ones.
 
       --json             Print the result as JSON.
   -h, --help             Show this help.
@@ -32,108 +38,175 @@ again. A device only remembers the system it was paired with last.
 ";
 
 fn main() -> ExitCode {
-    match run() {
-        Ok(()) => ExitCode::SUCCESS,
+    let (json, result) = match arguments() {
+        Ok(Some((json, command))) => (json, run(json, command)),
+        Ok(None) => return ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("bluezdualpair: {message}");
-            ExitCode::FAILURE
+            return ExitCode::FAILURE;
         }
+    };
+    let Err(error) = result else {
+        return ExitCode::SUCCESS;
+    };
+    if json {
+        print_json(&Reply::Error((&error).into()));
+    } else if error.is_permission_denied() {
+        eprintln!("bluezdualpair: {error}. Run it with sudo.");
+    } else {
+        eprintln!("bluezdualpair: {error}");
     }
+    ExitCode::FAILURE
 }
 
-fn run() -> Result<(), String> {
+enum Task {
+    Scan,
+    Sync(Request),
+    Backups,
+    Restore(String, Option<Mac>),
+    Delete(String, Mac),
+}
+
+struct Command {
+    task: Task,
+    keep: Option<usize>,
+}
+
+/// `None` when there is nothing left to do.
+fn arguments() -> Result<Option<(bool, Command)>, String> {
     use lexopt::prelude::*;
 
     let (mut json, mut force) = (false, false);
-    let mut words: Vec<OsString> = Vec::new();
+    let (mut windows, mut keep) = (None, None);
+    let mut words: Vec<String> = Vec::new();
     let mut args = lexopt::Parser::from_env();
+    let text = |value: std::ffi::OsString| {
+        value
+            .into_string()
+            .map_err(|_| "an argument is not valid text".to_owned())
+    };
     while let Some(arg) = args.next().map_err(|e| e.to_string())? {
         match arg {
             Short('h') | Long("help") => {
                 print!("{HELP}");
-                return Ok(());
+                return Ok(None);
             }
             Short('V') | Long("version") => {
                 println!("bluezdualpair {}", env!("CARGO_PKG_VERSION"));
-                return Ok(());
+                return Ok(None);
             }
             Long("json") => json = true,
             Long("force") => force = true,
-            Value(value) => words.push(value),
+            Long("windows") => windows = Some(text(args.value().map_err(|e| e.to_string())?)?),
+            Long("keep") => {
+                let number = args.value().and_then(|v| v.parse::<usize>());
+                match number.map_err(|e| e.to_string())? {
+                    0 => return Err("--keep needs at least 1".into()),
+                    number => keep = Some(number),
+                }
+            }
+            Value(value) => words.push(text(value)?),
             other => return Err(other.unexpected().to_string()),
         }
     }
-    let words: Vec<&str> = words
-        .iter()
-        .map(|word| word.to_str().ok_or("an argument is not valid text"))
-        .collect::<Result<_, _>>()?;
-    if force && words.first() != Some(&"sync") {
-        return Err("--force only works with sync".into());
+    let address =
+        |text: &&str| Mac::parse(text).ok_or(format!("'{text}' is not a Bluetooth address"));
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    if (force || windows.is_some()) && words.first() != Some(&"sync") {
+        return Err("--force and --windows only work with sync".into());
     }
-
-    match words.as_slice() {
-        [] => Err("no command given. Try 'bluezdualpair scan' or --help.".into()),
-        ["scan"] => show(json, &scan::scan().map_err(explain)?, table),
-        ["sync", devices @ ..] => {
-            let devices: Vec<Mac> = devices
-                .iter()
-                .map(|text| Mac::parse(text).ok_or(format!("'{text}' is not a Bluetooth address")))
-                .collect::<Result<_, _>>()?;
-            finish_even_if_interrupted()?;
-            let changed = change::apply(&devices, force).map_err(explain)?;
-            show(json, &changed, |changed| match changed {
-                Some(changed) => done(changed),
-                None => "Nothing to sync. 'bluezdualpair scan' shows why.\n".into(),
-            })
-        }
-        ["restore"] => show(json, &change::list_backups().map_err(explain)?, |list| {
-            backups(list)
+    if keep.is_some() && !matches!(words.as_slice(), ["sync", ..] | ["restore", _, ..]) {
+        return Err("--keep only works with sync and restore".into());
+    }
+    let task = match words.as_slice() {
+        [] => return Err("no command given. Try 'bluezdualpair scan' or --help.".into()),
+        ["scan"] => Task::Scan,
+        ["sync", devices @ ..] => Task::Sync(Request {
+            only: devices.iter().map(address).collect::<Result<_, _>>()?,
+            force,
+            windows,
         }),
-        ["restore", id] => {
-            finish_even_if_interrupted()?;
-            show(json, &change::restore(id).map_err(explain)?, done)
+        ["restore"] => Task::Backups,
+        ["restore", id] => Task::Restore((*id).to_owned(), None),
+        ["restore", id, device] => Task::Restore((*id).to_owned(), Some(address(device)?)),
+        ["delete", id, device] => Task::Delete((*id).to_owned(), address(device)?),
+        [command, ..] => {
+            return Err(format!(
+                "'{command}' is no command or has the wrong arguments. Try --help."
+            ));
         }
-        [command, ..] => Err(format!(
-            "'{command}' is no command or has too many arguments. Try --help."
-        )),
+    };
+    Ok(Some((json, Command { task, keep })))
+}
+
+fn run(json: bool, Command { task, keep }: Command) -> Result<(), Error> {
+    if !matches!(task, Task::Scan | Task::Backups) {
+        finish_even_if_interrupted()?;
+    }
+    let (changed, text) = match &task {
+        Task::Scan if json => (None, String::new()),
+        Task::Scan => (None, table(&scan::scan()?)),
+        Task::Sync(request) => {
+            let changed = change::apply(request)?;
+            let text = match &changed {
+                Some(changed) => done(changed, Action::Sync),
+                None => "Nothing to sync. 'bluezdualpair scan' shows why.\n".into(),
+            };
+            (changed, text)
+        }
+        Task::Backups => (None, backups(&change::list_backups()?)),
+        Task::Restore(id, only) => {
+            let changed = change::restore(id, *only)?;
+            let text = done(&changed, Action::Restore);
+            (Some(changed), text)
+        }
+        Task::Delete(id, device) => {
+            change::delete(id, *device)?;
+            (None, format!("Removed the old key of {device}\n"))
+        }
+    };
+    // The keys are already in place, so a problem here must not look like a failed sync.
+    if let Some(Err(error)) = changed.as_ref().and(keep).map(change::prune) {
+        eprintln!("bluezdualpair: could not remove old backups: {error}");
+    }
+    if json {
+        print_json(&Reply::Ok(Answer {
+            changed,
+            report: scan::scan()?,
+            backups: change::list_backups()?,
+        }));
+    } else {
+        print!("{text}");
+    }
+    Ok(())
+}
+
+fn print_json(reply: &Reply) {
+    match serde_json::to_string(reply) {
+        Ok(text) => println!("{text}"),
+        Err(error) => eprintln!("bluezdualpair: {error}"),
     }
 }
 
 /// Ctrl+C or a closed terminal in the middle of a change would leave Bluetooth off.
 /// A change takes a few seconds, so these signals only set a flag nobody reads.
-fn finish_even_if_interrupted() -> Result<(), String> {
+fn finish_even_if_interrupted() -> Result<(), Error> {
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
     for signal in [SIGHUP, SIGINT, SIGTERM] {
         signal_hook::flag::register(signal, Arc::new(AtomicBool::new(false)))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| Error::io("signal handler", e))?;
     }
     Ok(())
 }
 
-fn explain(error: bluezdualpair_core::Error) -> String {
-    if error.is_permission_denied() {
-        format!("{error}. Run it with sudo.")
-    } else {
-        error.to_string()
-    }
-}
-
-fn show<T: Serialize>(json: bool, value: &T, text: impl Fn(&T) -> String) -> Result<(), String> {
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(value).map_err(|e| e.to_string())?
-        );
-    } else {
-        print!("{}", text(value));
-    }
-    Ok(())
-}
-
-fn done(changed: &Changed) -> String {
+fn done(changed: &Changed, action: Action) -> String {
+    let what = match action {
+        Action::Sync => "Copied the Windows key of",
+        Action::Restore => "Put back the old key of",
+    };
     let mut out = String::new();
     for Target { device, .. } in &changed.devices {
-        let _ = writeln!(out, "New key written for {device}");
+        let _ = writeln!(out, "{what} {device}");
     }
     let _ = writeln!(
         out,
@@ -152,7 +225,7 @@ fn backups(list: &[Backup]) -> String {
         let devices: Vec<_> = backup
             .devices
             .iter()
-            .map(|t| t.device.to_string())
+            .map(|saved| saved.target.device.to_string())
             .collect();
         let _ = writeln!(out, "{}  {}", backup.id, devices.join(", "));
     }
@@ -197,10 +270,13 @@ fn table(report: &Report) -> String {
     if report.windows.is_empty() {
         let _ = writeln!(out, "No readable Windows installation found.");
     }
-    for skipped in &report.unreadable {
+    for skipped in &report.skipped {
         let reason = match &skipped.reason {
             Reason::Bitlocker => "encrypted with BitLocker, can't be read",
             Reason::Failed(detail) => detail,
+            // Only worth a line when Windows is missing.
+            Reason::NoWindows if report.windows.is_empty() => "no Windows on it",
+            Reason::NoWindows => continue,
         };
         let _ = writeln!(
             out,

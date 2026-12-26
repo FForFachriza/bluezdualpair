@@ -26,7 +26,11 @@ pub fn list() -> Result<Vec<Partition>> {
     let mut found = Vec::new();
     for entry in fs::read_dir(class).map_err(|e| Error::io(class.display(), e))? {
         let entry = entry.map_err(|e| Error::io(class.display(), e))?;
-        if !entry.path().join("partition").exists() {
+        let is_partition = entry.path().join("partition").exists();
+        // A BitLocker partition that was unlocked shows up as a second, readable device.
+        let is_unlocked = fs::read_to_string(entry.path().join("dm/uuid"))
+            .is_ok_and(|uuid| uuid.starts_with("CRYPT-BITLK-"));
+        if !is_partition && !is_unlocked {
             continue;
         }
         let device = Path::new("/dev").join(entry.file_name());

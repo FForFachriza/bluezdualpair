@@ -1,6 +1,6 @@
 //! Reads hives made for the test. No real pairing is used here.
 
-use bluezdualpair_core::hive::{self, Adapters};
+use bluezdualpair_core::hive::{self, Adapters, Kind};
 use bluezdualpair_core::windows::{HiveFiles, Volume};
 use bluezdualpair_core::{Error, Mac, Secret};
 use regf::marvin32_hash;
@@ -37,6 +37,8 @@ fn hive(link_key: [u8; 16]) -> Vec<u8> {
         hive.create_key(&device).unwrap();
         hive.add_value_binary(&device, Some("Name"), b"Test headset\0")
             .unwrap();
+        hive.add_value_dword(&device, Some("COD"), 0x240404)
+            .unwrap();
     }
     root_first(hive.to_bytes().unwrap())
 }
@@ -72,6 +74,7 @@ fn check(adapters: &Adapters, link_key: [u8; 16]) {
     let headset = &devices[&mac("112233445566")];
     assert_eq!(headset.link_key, Secret::from_bytes(&link_key));
     assert_eq!(headset.name.as_deref(), Some("Test headset"));
+    assert_eq!(headset.kind, Kind::Headphones);
     assert!(!headset.low_energy);
     let mouse = &devices[&mac("aabbccddeeff")];
     assert!(mouse.low_energy);

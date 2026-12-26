@@ -6,6 +6,7 @@ pub mod change;
 pub mod hive;
 pub mod key;
 pub mod partition;
+pub mod reply;
 pub mod scan;
 pub mod windows;
 
@@ -45,9 +46,27 @@ impl Error {
         }
     }
 
+    pub fn kind(&self) -> Problem {
+        match self {
+            Self::RolledBack { .. } => Problem::RolledBack,
+            Self::Service { .. } => Problem::Service,
+            _ => Problem::Other,
+        }
+    }
+
     pub fn is_permission_denied(&self) -> bool {
         matches!(self, Self::Io { source, .. } if source.kind() == std::io::ErrorKind::PermissionDenied)
     }
+}
+
+/// The errors the app explains in its own words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Problem {
+    /// A key could not be written, and the old ones were put back.
+    RolledBack,
+    Service,
+    Other,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;

@@ -2,10 +2,12 @@
 //! Bluetooth is stopped, and is undone if any part of it fails.
 
 use crate::bluez::{self, parse_info, with_link_key};
+use crate::hive::Kind;
 use crate::scan::{self, Status};
 use crate::{Error, Mac, Result, Secret};
 use chrono::{DateTime, NaiveDateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -63,23 +65,71 @@ impl Service for Systemd {
 }
 
 /// One device on one adapter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Target {
     pub adapter: Mac,
     pub device: Mac,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Changed {
     pub backup: String,
     pub devices: Vec<Target>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Backup {
     pub id: String,
     pub made: DateTime<Utc>,
-    pub devices: Vec<Target>,
+    pub before: Option<Action>,
+    pub devices: Vec<Saved>,
+}
+
+/// One old key in a backup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Saved {
+    #[serde(flatten)]
+    pub target: Target,
+    pub name: Option<String>,
+    pub kind: Kind,
+}
+
+/// Why a key was about to change when the backup was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Action {
+    Sync,
+    Restore,
+}
+
+impl Action {
+    const FILE: &str = "before";
+
+    fn word(self) -> &'static str {
+        match self {
+            Self::Sync => "sync",
+            Self::Restore => "restore",
+        }
+    }
+
+    fn read(backup: &Path) -> Option<Self> {
+        let word = fs::read_to_string(backup.join(Self::FILE)).ok()?;
+        [Self::Sync, Self::Restore]
+            .into_iter()
+            .find(|action| action.word() == word.trim())
+    }
+}
+
+/// What to copy from Windows.
+#[derive(Debug, Default)]
+pub struct Request {
+    /// Empty means every device whose keys differ.
+    pub only: Vec<Mac>,
+    /// Also copy keys that look older than the pairing in Linux.
+    pub force: bool,
+    /// The partition of the Windows to use, such as `nvme0n1p3`. Needed only when there
+    /// is more than one.
+    pub windows: Option<String>,
 }
 
 /// Where the files live. Tests point this at a temporary folder.
@@ -97,36 +147,41 @@ impl Default for Paths {
     }
 }
 
-/// Copies keys from Windows to Linux. An empty `only` means every device whose keys
-/// differ. `force` also copies keys that look older than the pairing in Linux.
-pub fn apply(only: &[Mac], force: bool) -> Result<Option<Changed>> {
+/// Copies keys from Windows to Linux.
+pub fn apply(request: &Request) -> Result<Option<Changed>> {
     let paths = Paths::default();
     let linux = bluez::read_pairings(&paths.bluez)?;
     let (mut found, _) = scan::find_windows()?;
-    found.retain(|windows| !windows.pairings.is_empty());
-    let windows = match found.as_slice() {
-        [] => {
+    let name = |windows: &scan::Found| scan::partition_name(&windows.partition.device);
+    match &request.windows {
+        Some(wanted) => found.retain(|windows| name(windows) == *wanted),
+        None => found.retain(|windows| !windows.pairings.is_empty()),
+    }
+    let windows = match (found.as_slice(), &request.windows) {
+        ([one], _) => one,
+        ([], Some(wanted)) => {
+            return Err(Error::Refused(format!(
+                "there is no readable Windows on {wanted}"
+            )));
+        }
+        ([], None) => {
             return Err(Error::Refused(
                 "no readable Windows with Bluetooth pairings was found".into(),
             ));
         }
-        [one] => one,
-        many => {
-            let devices: Vec<_> = many
-                .iter()
-                .map(|w| w.partition.device.display().to_string())
-                .collect();
+        (many, _) => {
+            let names: Vec<_> = many.iter().map(name).collect();
             return Err(Error::Refused(format!(
-                "there is more than one Windows with Bluetooth pairings ({}), and choosing between them is not supported yet",
-                devices.join(", ")
+                "there is more than one Windows with Bluetooth pairings. Choose one with --windows ({})",
+                names.join(", ")
             )));
         }
     };
-    let keys = choose(&windows.pairings, &linux, only, force)?;
+    let keys = choose(&windows.pairings, &linux, &request.only, request.force)?;
     if keys.is_empty() {
         return Ok(None);
     }
-    change(&paths, &mut Systemd, &keys).map(Some)
+    change(&paths, &mut Systemd, Action::Sync, &keys).map(Some)
 }
 
 fn choose(
@@ -181,28 +236,97 @@ fn choose(
     }
 }
 
-/// Puts back the keys of a backup. The keys it replaces are backed up too, so a
-/// restore can be undone the same way.
-pub fn restore(id: &str) -> Result<Changed> {
-    restore_in(&Paths::default(), &mut Systemd, id)
+/// Puts back the keys of a backup, or only the key of one device. The keys it replaces
+/// are backed up too, so a restore can be undone the same way.
+pub fn restore(id: &str, only: Option<Mac>) -> Result<Changed> {
+    restore_in(&Paths::default(), &mut Systemd, id, only)
 }
 
-pub fn restore_in(paths: &Paths, service: &mut dyn Service, id: &str) -> Result<Changed> {
-    // Only an id from the list is used, so it can't lead to another folder.
-    let backup = list_backups_in(paths)?
-        .into_iter()
-        .find(|backup| backup.id == id)
-        .ok_or_else(|| Error::Refused(format!("there is no backup called {id}")))?;
-    let root = paths.own.join("backups").join(&backup.id);
+pub fn restore_in(
+    paths: &Paths,
+    service: &mut dyn Service,
+    id: &str,
+    only: Option<Mac>,
+) -> Result<Changed> {
+    let (root, targets) = saved_in(paths, id, only)?;
     let mut keys = Vec::new();
-    for target in backup.devices {
+    for target in targets {
         let info = info_path(&root, target);
         let key = parse_info(&read(&info)?)
             .link_key
             .ok_or_else(|| Error::Refused(format!("{} has no key", info.display())))?;
         keys.push((target, key));
     }
-    change(paths, service, &keys)
+    change(paths, service, Action::Restore, &keys)
+}
+
+/// Removes the old key of one device from a backup, and the backup when it is empty.
+pub fn delete(id: &str, device: Mac) -> Result<()> {
+    delete_in(&Paths::default(), id, device)
+}
+
+pub fn delete_in(paths: &Paths, id: &str, device: Mac) -> Result<()> {
+    let _lock = lock(paths)?;
+    let (root, targets) = saved_in(paths, id, Some(device))?;
+    targets
+        .into_iter()
+        .try_for_each(|target| remove(&root, target))
+}
+
+/// Keeps the newest `keep` old keys of every device and removes the others.
+pub fn prune(keep: usize) -> Result<()> {
+    prune_in(&Paths::default(), keep)
+}
+
+pub fn prune_in(paths: &Paths, keep: usize) -> Result<()> {
+    let _lock = lock(paths)?;
+    let mut kept = BTreeMap::<Target, usize>::new();
+    for backup in list_backups_in(paths)? {
+        for Saved { target, .. } in backup.devices {
+            let count = kept.entry(target).or_default();
+            *count += 1;
+            if *count > keep.max(1) {
+                remove(&paths.own.join("backups").join(&backup.id), target)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Only an id and devices from the list are used, so they can't lead to another folder.
+fn saved_in(paths: &Paths, id: &str, only: Option<Mac>) -> Result<(PathBuf, Vec<Target>)> {
+    let backup = list_backups_in(paths)?
+        .into_iter()
+        .find(|backup| backup.id == id)
+        .ok_or_else(|| Error::Refused(format!("there is no backup called {id}")))?;
+    let targets: Vec<Target> = backup
+        .devices
+        .iter()
+        .map(|saved| saved.target)
+        .filter(|target| only.is_none_or(|device| target.device == device))
+        .collect();
+    if targets.is_empty() {
+        return Err(Error::Refused(format!(
+            "backup {id} has no key for this device"
+        )));
+    }
+    Ok((paths.own.join("backups").join(&backup.id), targets))
+}
+
+/// Never removes a folder that still has something in it.
+fn remove(backup: &Path, target: Target) -> Result<()> {
+    let info = info_path(backup, target);
+    fs::remove_file(&info).map_err(|e| Error::io(info.display(), e))?;
+    let device = info.parent().unwrap_or(backup);
+    let adapter = device.parent().unwrap_or(backup);
+    if fs::remove_dir(device).is_ok()
+        && fs::remove_dir(adapter).is_ok()
+        && bluez::addresses_in(backup)?.is_empty()
+    {
+        let _ = fs::remove_file(backup.join(Action::FILE));
+        let _ = fs::remove_dir(backup);
+    }
+    Ok(())
 }
 
 /// All backups, newest first.
@@ -228,13 +352,23 @@ pub fn list_backups_in(paths: &Paths) -> Result<Vec<Backup>> {
         };
         let mut devices = Vec::new();
         for (adapter, path) in bluez::addresses_in(&entry.path())? {
-            for (device, _) in bluez::addresses_in(&path)? {
-                devices.push(Target { adapter, device });
+            for (device, path) in bluez::addresses_in(&path)? {
+                // A power cut can leave a backup without its file. It must not hide the others.
+                let Ok(info) = read(&path.join("info")) else {
+                    continue;
+                };
+                let pairing = parse_info(&info);
+                devices.push(Saved {
+                    target: Target { adapter, device },
+                    name: pairing.name,
+                    kind: pairing.kind,
+                });
             }
         }
-        devices.sort();
+        devices.sort_by_key(|saved| saved.target);
         backups.push(Backup {
             id,
+            before: Action::read(&entry.path()),
             made: made.and_utc(),
             devices,
         });
@@ -248,25 +382,32 @@ pub fn list_backups_in(paths: &Paths) -> Result<Vec<Backup>> {
 pub fn change(
     paths: &Paths,
     service: &mut dyn Service,
+    action: Action,
     keys: &[(Target, Secret)],
 ) -> Result<Changed> {
-    private_dir(&paths.own)?;
-    let lock_path = paths.own.join("lock");
-    let lock = File::create(&lock_path).map_err(|e| Error::io(lock_path.display(), e))?;
-    lock.try_lock()
-        .map_err(|_| Error::Refused("another change is still running".into()))?;
-
+    let _lock = lock(paths)?;
     let was_active = service.is_active()?;
-    let result = change_stopped(paths, service, keys);
+    let result = change_stopped(paths, service, action, keys);
     let started = if was_active { service.start() } else { Ok(()) };
     let changed = result?;
     started?;
     Ok(changed)
 }
 
+/// Held until the file is closed.
+fn lock(paths: &Paths) -> Result<File> {
+    private_dir(&paths.own)?;
+    let path = paths.own.join("lock");
+    let lock = File::create(&path).map_err(|e| Error::io(path.display(), e))?;
+    lock.try_lock()
+        .map_err(|_| Error::Refused("another change is still running".into()))?;
+    Ok(lock)
+}
+
 fn change_stopped(
     paths: &Paths,
     service: &mut dyn Service,
+    action: Action,
     keys: &[(Target, Secret)],
 ) -> Result<Changed> {
     service.stop()?;
@@ -281,6 +422,7 @@ fn change_stopped(
         files.push((*target, path, old, new));
     }
     let (id, backup) = new_backup(&paths.own.join("backups"))?;
+    write(&backup.join(Action::FILE), action.word())?;
     for (target, _, old, _) in &files {
         let copy = info_path(&backup, *target);
         private_dir(copy.parent().expect("info is always in a device folder"))?;
@@ -396,7 +538,6 @@ fn write(path: &Path, content: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::hive::{Adapters, Pairing};
-    use std::collections::BTreeMap;
     use std::time::{Duration, UNIX_EPOCH};
 
     const ADAPTER: &str = "0A:0B:0C:0D:0E:0F";

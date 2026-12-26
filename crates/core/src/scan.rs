@@ -1,22 +1,22 @@
 //! Compares the pairings of both systems. The result says whether keys match and
 //! never contains a key.
 
-use crate::hive::{self, Adapters, Pairing};
+use crate::hive::{self, Adapters, Kind as DeviceKind, Pairing};
 use crate::partition::{self, Kind, Partition};
 use crate::windows::Volume;
 use crate::{Error, Mac, Result, bluez};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
     pub windows: Vec<Windows>,
-    /// Partitions that may hold Windows but could not be read.
-    pub unreadable: Vec<Unreadable>,
+    /// The other NTFS and BitLocker partitions.
+    pub skipped: Vec<Skipped>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Windows {
     pub device: PathBuf,
     pub size: u64,
@@ -26,34 +26,37 @@ pub struct Windows {
     pub adapters: Vec<Adapter>,
 }
 
-#[derive(Debug, Serialize)]
-pub struct Unreadable {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Skipped {
     pub device: PathBuf,
     pub size: u64,
     pub reason: Reason,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", tag = "kind", content = "detail")]
 pub enum Reason {
     Bitlocker,
+    /// An ordinary data partition.
+    NoWindows,
     Failed(String),
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Adapter {
     pub address: Mac,
     pub devices: Vec<Device>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Device {
     pub address: Mac,
     pub name: Option<String>,
+    pub kind: DeviceKind,
     pub status: Status,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Status {
     Match,
@@ -68,6 +71,27 @@ pub enum Status {
     LowEnergy,
 }
 
+impl Windows {
+    /// The short name of the partition, such as `nvme0n1p3`.
+    pub fn name(&self) -> String {
+        partition_name(&self.device)
+    }
+
+    /// Whether Windows itself has paired anything.
+    pub fn has_pairings(&self) -> bool {
+        self.adapters
+            .iter()
+            .flat_map(|adapter| &adapter.devices)
+            .any(|device| device.status != Status::OnlyLinux)
+    }
+}
+
+pub fn partition_name(device: &Path) -> String {
+    device
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+}
+
 /// A Windows installation with its keys. Stays inside this crate.
 pub(crate) struct Found {
     pub partition: Partition,
@@ -77,7 +101,7 @@ pub(crate) struct Found {
 
 pub fn scan() -> Result<Report> {
     let linux = bluez::read_pairings(Path::new(bluez::STATE_DIR))?;
-    let (found, unreadable) = find_windows()?;
+    let (found, skipped) = find_windows()?;
     let windows = found
         .into_iter()
         .map(|found| Windows {
@@ -87,14 +111,11 @@ pub fn scan() -> Result<Report> {
             size: found.partition.size,
         })
         .collect();
-    Ok(Report {
-        windows,
-        unreadable,
-    })
+    Ok(Report { windows, skipped })
 }
 
-pub(crate) fn find_windows() -> Result<(Vec<Found>, Vec<Unreadable>)> {
-    let (mut found, mut unreadable) = (Vec::new(), Vec::new());
+pub(crate) fn find_windows() -> Result<(Vec<Found>, Vec<Skipped>)> {
+    let (mut found, mut skipped) = (Vec::new(), Vec::new());
     for partition in partition::list()? {
         let reason = match partition.kind {
             Kind::Bitlocker => Reason::Bitlocker,
@@ -107,18 +128,17 @@ pub(crate) fn find_windows() -> Result<(Vec<Found>, Vec<Unreadable>)> {
                     });
                     continue;
                 }
-                // An ordinary data partition.
-                Err(Error::NotFound(_)) => continue,
+                Err(Error::NotFound(_)) => Reason::NoWindows,
                 Err(e) => Reason::Failed(e.to_string()),
             },
         };
-        unreadable.push(Unreadable {
+        skipped.push(Skipped {
             device: partition.device,
             size: partition.size,
             reason,
         });
     }
-    Ok((found, unreadable))
+    Ok((found, skipped))
 }
 
 fn read_windows(device: &Path) -> Result<(Adapters, bool)> {
@@ -148,6 +168,12 @@ pub fn compare(windows: &Adapters, linux: &Adapters) -> Vec<Adapter> {
                         Device {
                             address: *device,
                             name: [l, w].into_iter().flatten().find_map(|p| p.name.clone()),
+                            kind: [l, w]
+                                .into_iter()
+                                .flatten()
+                                .map(|p| p.kind)
+                                .find(|kind| *kind != DeviceKind::Other)
+                                .unwrap_or_default(),
                             status: status(w, l),
                         }
                     })

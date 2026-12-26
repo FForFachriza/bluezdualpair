@@ -1,7 +1,9 @@
 //! Changes a made-up copy of BlueZ's folder. The real one and the real service are
 //! never touched.
 
-use bluezdualpair_core::change::{Paths, Service, Target, change, list_backups_in, restore_in};
+use bluezdualpair_core::change::{
+    Action, Paths, Service, Target, change, delete_in, list_backups_in, prune_in, restore_in,
+};
 use bluezdualpair_core::{Error, Mac, Result, Secret};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -113,7 +115,7 @@ fn a_change_and_its_restore() {
     let setup = Setup::new();
     let mut service = Fake::new();
     let keys = [(target(DEVICES[0]), key(0x22))];
-    let changed = change(&setup.paths, &mut service, &keys).unwrap();
+    let changed = change(&setup.paths, &mut service, Action::Sync, &keys).unwrap();
     assert_eq!(setup.content(DEVICES[0]), info(0x22));
     assert_eq!(setup.content(DEVICES[1]), info(0x11), "not asked for");
     assert!(service.active);
@@ -133,9 +135,13 @@ fn a_change_and_its_restore() {
         0o600
     );
 
-    restore_in(&setup.paths, &mut service, &changed.backup).unwrap();
+    restore_in(&setup.paths, &mut service, &changed.backup, None).unwrap();
     assert_eq!(setup.content(DEVICES[0]), info(0x11));
-    assert_eq!(list_backups_in(&setup.paths).unwrap().len(), 2);
+    let backups = list_backups_in(&setup.paths).unwrap();
+    assert_eq!(backups.len(), 2);
+    assert_eq!(backups[0].before, Some(Action::Restore));
+    assert_eq!(backups[1].before, Some(Action::Sync));
+    assert_eq!(backups[1].devices[0].name.as_deref(), Some("Headset"));
     let files = fs::read_dir(setup.info(DEVICES[0]).parent().unwrap()).unwrap();
     assert_eq!(files.count(), 1, "no temporary file left");
 }
@@ -149,6 +155,7 @@ fn bluetooth_that_wakes_up_does_not_win() {
     change(
         &setup.paths,
         &mut service,
+        Action::Sync,
         &[(target(DEVICES[0]), key(0x22))],
     )
     .unwrap();
@@ -163,6 +170,7 @@ fn bluetooth_that_never_stays_off_rolls_back() {
     let result = change(
         &setup.paths,
         &mut service,
+        Action::Sync,
         &[(target(DEVICES[0]), key(0x22))],
     );
     assert!(
@@ -182,7 +190,7 @@ fn a_failed_write_puts_every_key_back() {
     fs::create_dir(&blocker).unwrap();
     let keys = DEVICES.map(|device| (target(device), key(0x22)));
     assert!(matches!(
-        change(&setup.paths, &mut service, &keys),
+        change(&setup.paths, &mut service, Action::Sync, &keys),
         Err(Error::RolledBack { .. })
     ));
     for device in DEVICES {
@@ -199,12 +207,12 @@ fn problems_before_writing_change_nothing() {
         (target(DEVICES[0]), key(0x22)),
         (target("11:22:33:44:55:88"), key(0x22)),
     ];
-    assert!(change(&setup.paths, &mut service, &keys).is_err());
+    assert!(change(&setup.paths, &mut service, Action::Sync, &keys).is_err());
     assert_eq!(setup.content(DEVICES[0]), info(0x11));
     assert!(service.active);
 
     service.fail_stop = true;
-    assert!(change(&setup.paths, &mut service, &keys[..1]).is_err());
+    assert!(change(&setup.paths, &mut service, Action::Sync, &keys[..1]).is_err());
     assert_eq!(setup.content(DEVICES[0]), info(0x11));
 }
 
@@ -216,6 +224,7 @@ fn bluetooth_that_was_off_stays_off() {
     change(
         &setup.paths,
         &mut service,
+        Action::Sync,
         &[(target(DEVICES[0]), key(0x22))],
     )
     .unwrap();
@@ -227,8 +236,74 @@ fn restore_accepts_only_a_listed_backup() {
     let setup = Setup::new();
     for id in ["", "..", "../../bluetooth", "20200101T000000000Z"] {
         assert!(matches!(
-            restore_in(&setup.paths, &mut Fake::new(), id),
+            restore_in(&setup.paths, &mut Fake::new(), id, None),
             Err(Error::Refused(_))
         ));
     }
+}
+
+#[test]
+fn one_device_of_a_backup() {
+    let setup = Setup::new();
+    let mut service = Fake::new();
+    let keys = DEVICES.map(|device| (target(device), key(0x22)));
+    let id = change(&setup.paths, &mut service, Action::Sync, &keys)
+        .unwrap()
+        .backup;
+    let [first, second] = DEVICES.map(|device| target(device).device);
+
+    restore_in(&setup.paths, &mut service, &id, Some(first)).unwrap();
+    assert_eq!(setup.content(DEVICES[0]), info(0x11));
+    assert_eq!(setup.content(DEVICES[1]), info(0x22), "not asked for");
+
+    let devices = |id: &str| {
+        list_backups_in(&setup.paths)
+            .unwrap()
+            .into_iter()
+            .find(|backup| backup.id == id)
+            .map(|backup| backup.devices.len())
+    };
+    delete_in(&setup.paths, &id, first).unwrap();
+    assert_eq!(devices(&id), Some(1));
+    assert!(delete_in(&setup.paths, &id, first).is_err(), "already gone");
+    delete_in(&setup.paths, &id, second).unwrap();
+    assert_eq!(devices(&id), None);
+    assert!(!setup.paths.own.join("backups").join(&id).exists());
+    assert_eq!(
+        setup.content(DEVICES[1]),
+        info(0x22),
+        "BlueZ is not touched"
+    );
+}
+
+#[test]
+fn only_the_newest_backups_of_each_device_stay() {
+    let setup = Setup::new();
+    let mut service = Fake::new();
+    let mut sync = |device, byte| {
+        change(
+            &setup.paths,
+            &mut service,
+            Action::Sync,
+            &[(target(device), key(byte))],
+        )
+        .unwrap()
+        .backup
+    };
+    sync(DEVICES[0], 1);
+    let other = sync(DEVICES[1], 1);
+    let newest = [sync(DEVICES[0], 2), sync(DEVICES[0], 3)];
+    prune_in(&setup.paths, 2).unwrap();
+    let left: Vec<String> = list_backups_in(&setup.paths)
+        .unwrap()
+        .into_iter()
+        .map(|backup| backup.id)
+        .collect();
+    assert_eq!(left, [newest[1].clone(), newest[0].clone(), other]);
+    prune_in(&setup.paths, 0).unwrap();
+    assert_eq!(
+        list_backups_in(&setup.paths).unwrap().len(),
+        2,
+        "never none"
+    );
 }

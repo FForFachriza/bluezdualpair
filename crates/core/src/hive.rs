@@ -6,6 +6,7 @@ use notatin::cell_key_node::CellKeyNode;
 use notatin::cell_value::CellValue;
 use notatin::parser::Parser;
 use notatin::parser_builder::ParserBuilder;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::time::SystemTime;
@@ -13,6 +14,7 @@ use std::time::SystemTime;
 #[derive(Debug, Default)]
 pub struct Pairing {
     pub name: Option<String>,
+    pub kind: Kind,
     /// Bluetooth Classic link key.
     pub link_key: Option<Secret>,
     /// The device also, or only, has Bluetooth Low Energy keys.
@@ -20,6 +22,38 @@ pub struct Pairing {
     /// Linux: when the device was paired. Windows: when any pairing of the adapter last
     /// changed, so this device was not paired later than that.
     pub time: Option<SystemTime>,
+}
+
+/// What a device says it is, from its Bluetooth "class of device" number.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Kind {
+    Headphones,
+    Speaker,
+    Keyboard,
+    Mouse,
+    Gamepad,
+    Phone,
+    Computer,
+    #[default]
+    Other,
+}
+
+impl Kind {
+    pub(crate) fn from_class(class: u32) -> Self {
+        let (major, minor) = (class >> 8 & 0x1F, class >> 2 & 0x3F);
+        match (major, minor) {
+            (1, _) => Self::Computer,
+            (2, _) => Self::Phone,
+            (4, 1 | 2 | 6) => Self::Headphones,
+            (4, 5 | 7 | 8 | 10) => Self::Speaker,
+            // Peripherals: two bits for keyboard and mouse, then the finer kind.
+            (5, _) if minor & 0x10 != 0 => Self::Keyboard,
+            (5, _) if minor & 0x20 != 0 => Self::Mouse,
+            (5, 1 | 2) => Self::Gamepad,
+            _ => Self::Other,
+        }
+    }
 }
 
 /// Paired devices by adapter address.
@@ -68,9 +102,14 @@ pub fn read_pairings(files: HiveFiles) -> Result<Adapters> {
             let name = ["FriendlyName", "Name"]
                 .iter()
                 .find_map(|value| text(device.get_value(value)?.get_content().0));
+            let kind = match device.get_value("COD").map(|value| value.get_content().0) {
+                Some(CellValue::U32(class)) => Kind::from_class(class),
+                _ => Kind::Other,
+            };
             for paired in adapters.values_mut() {
                 if let Some(pairing) = paired.get_mut(&address) {
                     pairing.name.clone_from(&name);
+                    pairing.kind = kind;
                 }
             }
         }
@@ -115,4 +154,26 @@ fn text(value: CellValue) -> Option<String> {
     };
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Kind;
+
+    #[test]
+    fn kinds_from_real_devices() {
+        for (class, kind) in [
+            (0x240404, Kind::Headphones),
+            (0x240418, Kind::Headphones),
+            (0x240414, Kind::Speaker),
+            (0x002540, Kind::Keyboard),
+            (0x002580, Kind::Mouse),
+            (0x0025C0, Kind::Keyboard),
+            (0x002508, Kind::Gamepad),
+            (0x5A020C, Kind::Phone),
+            (0, Kind::Other),
+        ] {
+            assert_eq!(Kind::from_class(class), kind, "{class:06X}");
+        }
+    }
 }

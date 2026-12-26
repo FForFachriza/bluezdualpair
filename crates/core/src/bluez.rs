@@ -1,6 +1,6 @@
 //! Reads the pairings BlueZ keeps in `/var/lib/bluetooth`.
 
-use crate::hive::{Adapters, Pairing};
+use crate::hive::{Adapters, Kind, Pairing};
 use crate::{Error, Mac, Result, Secret};
 use std::fs;
 use std::io::ErrorKind;
@@ -80,6 +80,10 @@ pub(crate) fn parse_info(content: &str) -> Pairing {
         };
         match (section, key) {
             ("General", "Name") if !value.is_empty() => pairing.name = Some(value.to_owned()),
+            ("General", "Class") => {
+                let class = value.strip_prefix("0x").unwrap_or(value);
+                pairing.kind = u32::from_str_radix(class, 16).map_or(Kind::Other, Kind::from_class);
+            }
             ("LinkKey", "Key") => pairing.link_key = Secret::from_hex(value),
             _ => {}
         }
@@ -97,6 +101,7 @@ mod tests {
             "[General]\nName=Space Travel 2\nClass=0x240404\n\n[LinkKey]\nKey=000102030405060708090A0B0C0D0E0F\nType=4\nPINLength=0\n",
         );
         assert_eq!(pairing.name.as_deref(), Some("Space Travel 2"));
+        assert_eq!(pairing.kind, Kind::Headphones);
         assert_eq!(
             pairing.link_key,
             Secret::from_bytes(&(0..16).collect::<Vec<u8>>())
