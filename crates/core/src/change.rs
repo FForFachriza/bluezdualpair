@@ -1,0 +1,456 @@
+//! Writes link keys to BlueZ. Every change makes a backup first, happens while
+//! Bluetooth is stopped, and is undone if any part of it fails.
+
+use crate::bluez::{self, parse_info, with_link_key};
+use crate::scan::{self, Status};
+use crate::{Error, Mac, Result, Secret};
+use chrono::{DateTime, NaiveDateTime, Utc};
+use serde::Serialize;
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const OWN_DIR: &str = "/var/lib/bluezdualpair";
+const ID_FORMAT: &str = "%Y%m%dT%H%M%S%3fZ";
+
+/// What a change needs from the Bluetooth service.
+pub trait Service {
+    fn is_active(&mut self) -> Result<bool>;
+    fn stop(&mut self) -> Result<()>;
+    fn start(&mut self) -> Result<()>;
+}
+
+pub struct Systemd;
+
+impl Systemd {
+    fn run(action: &str) -> Result<()> {
+        let fail = |detail: String| Error::Service {
+            action: action.to_owned(),
+            detail,
+        };
+        let output = Command::new("/usr/bin/systemctl")
+            .args([action, "bluetooth.service"])
+            .output()
+            .map_err(|e| fail(e.to_string()))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            let detail = String::from_utf8_lossy(&output.stderr);
+            Err(fail(detail.trim().to_owned()))
+        }
+    }
+}
+
+impl Service for Systemd {
+    fn is_active(&mut self) -> Result<bool> {
+        match Self::run("is-active") {
+            Ok(()) => Ok(true),
+            // systemctl answers "no" without a message. A real problem has one.
+            Err(Error::Service { detail, .. }) if detail.is_empty() => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        Self::run("stop")
+    }
+
+    fn start(&mut self) -> Result<()> {
+        Self::run("start")
+    }
+}
+
+/// One device on one adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Target {
+    pub adapter: Mac,
+    pub device: Mac,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Changed {
+    pub backup: String,
+    pub devices: Vec<Target>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Backup {
+    pub id: String,
+    pub made: DateTime<Utc>,
+    pub devices: Vec<Target>,
+}
+
+/// Where the files live. Tests point this at a temporary folder.
+pub struct Paths {
+    pub bluez: PathBuf,
+    pub own: PathBuf,
+}
+
+impl Default for Paths {
+    fn default() -> Self {
+        Self {
+            bluez: bluez::STATE_DIR.into(),
+            own: OWN_DIR.into(),
+        }
+    }
+}
+
+/// Copies keys from Windows to Linux. An empty `only` means every device whose keys
+/// differ. `force` also copies keys that look older than the pairing in Linux.
+pub fn apply(only: &[Mac], force: bool) -> Result<Option<Changed>> {
+    let paths = Paths::default();
+    let linux = bluez::read_pairings(&paths.bluez)?;
+    let (mut found, _) = scan::find_windows()?;
+    found.retain(|windows| !windows.pairings.is_empty());
+    let windows = match found.as_slice() {
+        [] => {
+            return Err(Error::Refused(
+                "no readable Windows with Bluetooth pairings was found".into(),
+            ));
+        }
+        [one] => one,
+        many => {
+            let devices: Vec<_> = many
+                .iter()
+                .map(|w| w.partition.device.display().to_string())
+                .collect();
+            return Err(Error::Refused(format!(
+                "there is more than one Windows with Bluetooth pairings ({}), and choosing between them is not supported yet",
+                devices.join(", ")
+            )));
+        }
+    };
+    let keys = choose(&windows.pairings, &linux, only, force)?;
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    change(&paths, &mut Systemd, &keys).map(Some)
+}
+
+fn choose(
+    windows: &crate::hive::Adapters,
+    linux: &crate::hive::Adapters,
+    only: &[Mac],
+    force: bool,
+) -> Result<Vec<(Target, Secret)>> {
+    let mut keys = Vec::new();
+    let mut seen = Vec::new();
+    for (adapter, devices) in windows {
+        for (device, pairing) in devices {
+            if !only.is_empty() && !only.contains(device) {
+                continue;
+            }
+            seen.push(*device);
+            let in_linux = linux.get(adapter).and_then(|devices| devices.get(device));
+            let wanted = match scan::status(Some(pairing), in_linux) {
+                Status::Differ => true,
+                Status::WindowsOutdated if force => true,
+                Status::WindowsOutdated if !only.is_empty() => {
+                    return Err(Error::Refused(format!(
+                        "{device} was paired in Linux after the last pairing in Windows, so its Windows key no longer works. Pair it in Windows again, then sync. Nothing was changed"
+                    )));
+                }
+                Status::OnlyWindows if !only.is_empty() => {
+                    return Err(Error::Refused(format!(
+                        "{device} is not paired in Linux. Pair it in Linux first, then in Windows, then sync. Nothing was changed"
+                    )));
+                }
+                Status::LowEnergy if !only.is_empty() => {
+                    return Err(Error::Refused(format!(
+                        "{device} uses Bluetooth Low Energy, which is not supported yet. Nothing was changed"
+                    )));
+                }
+                _ => false,
+            };
+            if let (true, Some(key)) = (wanted, &pairing.link_key) {
+                let target = Target {
+                    adapter: *adapter,
+                    device: *device,
+                };
+                keys.push((target, key.clone()));
+            }
+        }
+    }
+    match only.iter().find(|device| !seen.contains(device)) {
+        Some(device) => Err(Error::Refused(format!(
+            "{device} is not paired in Windows. Nothing was changed"
+        ))),
+        None => Ok(keys),
+    }
+}
+
+/// Puts back the keys of a backup. The keys it replaces are backed up too, so a
+/// restore can be undone the same way.
+pub fn restore(id: &str) -> Result<Changed> {
+    restore_in(&Paths::default(), &mut Systemd, id)
+}
+
+pub fn restore_in(paths: &Paths, service: &mut dyn Service, id: &str) -> Result<Changed> {
+    // Only an id from the list is used, so it can't lead to another folder.
+    let backup = list_backups_in(paths)?
+        .into_iter()
+        .find(|backup| backup.id == id)
+        .ok_or_else(|| Error::Refused(format!("there is no backup called {id}")))?;
+    let root = paths.own.join("backups").join(&backup.id);
+    let mut keys = Vec::new();
+    for target in backup.devices {
+        let info = info_path(&root, target);
+        let key = parse_info(&read(&info)?)
+            .link_key
+            .ok_or_else(|| Error::Refused(format!("{} has no key", info.display())))?;
+        keys.push((target, key));
+    }
+    change(paths, service, &keys)
+}
+
+/// All backups, newest first.
+pub fn list_backups() -> Result<Vec<Backup>> {
+    list_backups_in(&Paths::default())
+}
+
+pub fn list_backups_in(paths: &Paths) -> Result<Vec<Backup>> {
+    let root = paths.own.join("backups");
+    let entries = match fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(Error::io(root.display(), e)),
+    };
+    let mut backups = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| Error::io(root.display(), e))?;
+        let Ok(id) = entry.file_name().into_string() else {
+            continue;
+        };
+        let Ok(made) = NaiveDateTime::parse_from_str(&id, ID_FORMAT) else {
+            continue;
+        };
+        let mut devices = Vec::new();
+        for (adapter, path) in bluez::addresses_in(&entry.path())? {
+            for (device, _) in bluez::addresses_in(&path)? {
+                devices.push(Target { adapter, device });
+            }
+        }
+        devices.sort();
+        backups.push(Backup {
+            id,
+            made: made.and_utc(),
+            devices,
+        });
+    }
+    backups.sort_by(|a, b| b.id.cmp(&a.id));
+    Ok(backups)
+}
+
+/// Writes `keys` to BlueZ. Bluetooth runs again afterwards if it ran before, whether
+/// or not the change worked.
+pub fn change(
+    paths: &Paths,
+    service: &mut dyn Service,
+    keys: &[(Target, Secret)],
+) -> Result<Changed> {
+    private_dir(&paths.own)?;
+    let lock_path = paths.own.join("lock");
+    let lock = File::create(&lock_path).map_err(|e| Error::io(lock_path.display(), e))?;
+    lock.try_lock()
+        .map_err(|_| Error::Refused("another change is still running".into()))?;
+
+    let was_active = service.is_active()?;
+    let result = change_stopped(paths, service, keys);
+    let started = if was_active { service.start() } else { Ok(()) };
+    let changed = result?;
+    started?;
+    Ok(changed)
+}
+
+fn change_stopped(
+    paths: &Paths,
+    service: &mut dyn Service,
+    keys: &[(Target, Secret)],
+) -> Result<Changed> {
+    service.stop()?;
+
+    // Read only now: BlueZ may write these files while it shuts down.
+    let mut files = Vec::new();
+    for (target, key) in keys {
+        let path = info_path(&paths.bluez, *target);
+        let old = read(&path)?;
+        let new = with_link_key(&old, key)
+            .ok_or_else(|| Error::Refused(format!("{} has no link key", path.display())))?;
+        files.push((*target, path, old, new));
+    }
+    let (id, backup) = new_backup(&paths.own.join("backups"))?;
+    for (target, _, old, _) in &files {
+        let copy = info_path(&backup, *target);
+        private_dir(copy.parent().expect("info is always in a device folder"))?;
+        write(&copy, old)?;
+    }
+
+    let written = files
+        .iter()
+        .try_for_each(|(_, path, _, new)| write(path, new))
+        .and_then(|()| settle(service, &files));
+    if let Err(cause) = written {
+        let failed: Vec<String> = files
+            .iter()
+            .filter_map(|(_, path, old, _)| write(path, old).err())
+            .map(|e| e.to_string())
+            .collect();
+        let rollback = if failed.is_empty() {
+            "The old keys are back in place".to_owned()
+        } else {
+            format!(
+                "Putting the old keys back failed too ({}). They are saved in {}",
+                failed.join("; "),
+                backup.display()
+            )
+        };
+        return Err(Error::RolledBack {
+            cause: Box::new(cause),
+            rollback,
+        });
+    }
+    Ok(Changed {
+        backup: id,
+        devices: keys.iter().map(|(target, _)| *target).collect(),
+    })
+}
+
+/// Any program that talks to Bluetooth can make D-Bus start the service again in the
+/// middle of a change. It would then have loaded the old keys and could write them
+/// back, so stop it again and check.
+fn settle(service: &mut dyn Service, files: &[(Target, PathBuf, String, String)]) -> Result<()> {
+    for _ in 0..5 {
+        if !service.is_active()? {
+            return Ok(());
+        }
+        service.stop()?;
+        for (_, path, _, new) in files {
+            if read(path)? != *new {
+                write(path, new)?;
+            }
+        }
+    }
+    Err(Error::Refused(
+        "another program keeps starting Bluetooth".into(),
+    ))
+}
+
+/// Makes a folder that did not exist before, so no backup ever replaces another.
+fn new_backup(root: &Path) -> Result<(String, PathBuf)> {
+    private_dir(root)?;
+    loop {
+        let id = Utc::now().format(ID_FORMAT).to_string();
+        let path = root.join(&id);
+        match DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => return Ok((id, path)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(e) => return Err(Error::io(path.display(), e)),
+        }
+    }
+}
+
+fn info_path(root: &Path, target: Target) -> PathBuf {
+    root.join(target.adapter.to_string())
+        .join(target.device.to_string())
+        .join("info")
+}
+
+fn read(path: &Path) -> Result<String> {
+    fs::read_to_string(path).map_err(|e| Error::io(path.display(), e))
+}
+
+fn private_dir(path: &Path) -> Result<()> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|e| Error::io(path.display(), e))
+}
+
+/// Replaces the file in one step, so a power cut leaves either the old or the new one.
+fn write(path: &Path, content: &str) -> Result<()> {
+    let temporary = path.with_extension("bluezdualpair");
+    let replace = || {
+        let _ = fs::remove_file(&temporary);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
+        File::open(path.parent().unwrap_or(Path::new("/")))?.sync_all()
+    };
+    replace().map_err(|e| {
+        let _ = fs::remove_file(&temporary);
+        Error::io(path.display(), e)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hive::{Adapters, Pairing};
+    use std::collections::BTreeMap;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    const ADAPTER: &str = "0A:0B:0C:0D:0E:0F";
+
+    fn mac(text: &str) -> Mac {
+        Mac::parse(text).unwrap()
+    }
+
+    fn system(devices: &[(&str, u8, u64)]) -> Adapters {
+        let devices = devices
+            .iter()
+            .map(|(address, key, seconds)| {
+                let pairing = Pairing {
+                    link_key: Secret::from_bytes(&[*key; 16]),
+                    time: Some(UNIX_EPOCH + Duration::from_secs(*seconds)),
+                    ..Pairing::default()
+                };
+                (mac(address), pairing)
+            })
+            .collect::<BTreeMap<_, _>>();
+        Adapters::from([(mac(ADAPTER), devices)])
+    }
+
+    #[test]
+    fn only_devices_that_gain_from_it_are_chosen() {
+        const SAME: &str = "11:11:11:11:11:11";
+        const DIFFER: &str = "22:22:22:22:22:22";
+        const OUTDATED: &str = "33:33:33:33:33:33";
+        const WINDOWS: &str = "44:44:44:44:44:44";
+        let windows = system(&[
+            (SAME, 1, 50),
+            (DIFFER, 1, 50),
+            (OUTDATED, 1, 50),
+            (WINDOWS, 1, 50),
+        ]);
+        let linux = system(&[(SAME, 1, 10), (DIFFER, 2, 10), (OUTDATED, 2, 90)]);
+        let chosen = |only: &[&str], force| {
+            let only: Vec<Mac> = only.iter().map(|text| mac(text)).collect();
+            choose(&windows, &linux, &only, force).map(|keys| {
+                keys.iter()
+                    .map(|(target, _)| target.device.to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(chosen(&[], false).unwrap(), [DIFFER]);
+        assert_eq!(chosen(&[], true).unwrap(), [DIFFER, OUTDATED]);
+        assert_eq!(chosen(&[OUTDATED], true).unwrap(), [OUTDATED]);
+        assert!(chosen(&[SAME], false).unwrap().is_empty());
+        for refused in [OUTDATED, WINDOWS, "55:55:55:55:55:55"] {
+            assert!(
+                matches!(chosen(&[refused], false), Err(Error::Refused(_))),
+                "{refused}"
+            );
+            assert!(chosen(&[DIFFER, refused], false).is_err(), "all or nothing");
+        }
+    }
+}
