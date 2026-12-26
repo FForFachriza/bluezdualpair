@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+  "http://www.freedesktop.org/software/polkit/policyconfig-1.dtd">
+<policyconfig>
+  <vendor>BluezDualPair</vendor>
+  <vendor_url>https://github.com/FForFachriza/bluezdualpair</vendor_url>
+  <action id="io.github.fforfachriza.bluezdualpair">
+    <description>Read and copy Bluetooth keys</description>
+    <description xml:lang="id">Membaca dan menyalin kunci Bluetooth</description>
+    <message>BluezDualPair needs your password to read or copy Bluetooth keys</message>
+    <message xml:lang="id">BluezDualPair butuh kata sandimu untuk membaca atau menyalin kunci Bluetooth</message>
+    <icon_name>bluetooth</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <!-- Scanning and then syncing asks only once within a few minutes. -->
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/bluezdualpair</annotate>
+  </action>
+</policyconfig>

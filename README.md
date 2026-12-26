@@ -7,10 +7,14 @@ Bluetooth adapter but keep their own keys, so pairing in one system breaks the p
 in the other. BluezDualPair copies the key from Windows to Linux, and the device then
 connects in both.
 
+![The list of devices, and two keys that differ](docs/devices-dark.png)
+
+The devices in the pictures are made up.
+
 ## Status
 
-Early. The command line tool works and has been tested with a Bluetooth Classic speaker on
-one laptop. The desktop app is being built. Low Energy devices are listed but not synced yet.
+Early. The command line tool has been tested with a Bluetooth Classic speaker on one laptop.
+The desktop app is new. Low Energy devices are listed but not synced yet.
 
 ## How to use it
 
@@ -20,17 +24,25 @@ come last.
 1. In Linux, pair the device.
 2. Restart into Windows and pair it again there. If it is already in the list, remove it first.
 3. Choose **Restart**, not Shut down, and start Linux. Don't pair the device again.
-4. Sync:
+4. Open BluezDualPair, choose the device, and choose **Sync from Windows**.
+
+Every sync saves the old Linux key first. You can put it back from **Backups**.
+
+The app is in English and Indonesian. Its colours follow DankMaterialShell, and it uses its
+own brass colours on other desktops. It needs a polkit agent, the program that shows the
+password window. GNOME, KDE and most desktop shells have one.
+
+### In a terminal
 
 ```sh
-sudo bluezdualpair scan    # shows which keys differ, changes nothing
-sudo bluezdualpair sync    # copies the keys, Bluetooth restarts for a moment
+sudo bluezdualpair scan         # shows which keys differ, changes nothing
+sudo bluezdualpair sync         # copies the keys, Bluetooth restarts for a moment
+sudo bluezdualpair restore      # lists the backups
+sudo bluezdualpair restore ID   # puts one back
 ```
 
 To sync only one device, add its address: `sudo bluezdualpair sync 00:00:5E:00:53:0A`.
-
-Every sync makes a backup first. `sudo bluezdualpair restore` lists the backups, and
-`sudo bluezdualpair restore ID` puts one back.
+`bluezdualpair --help` shows the rest, such as deleting old backups and JSON output.
 
 ## What it does to your system
 
@@ -38,22 +50,33 @@ Every sync makes a backup first. `sudo bluezdualpair restore` lists the backups,
 - In Linux, only the link key in `/var/lib/bluetooth/<adapter>/<device>/info` changes.
 - If a step fails, the old file is put back.
 - Backups contain the old keys. They are in `/var/lib/bluezdualpair/backups`, readable by root only.
-- Keys are never printed.
+- Keys are never shown or printed. The teeth of the drawn keys come from the device address.
+- The app runs as your user. Only the command line tool runs as root, after your password.
 
 ## Limits
 
 - An NTFS partition locked with BitLocker can't be read.
 - If Windows is hibernated or shut down with Fast Startup, its newest keys may be missing.
-- Only one Windows installation with Bluetooth pairings is supported.
+- With more than one Windows, choose one in **Settings**, or with `--windows` in a terminal.
 
-## Build
+## Build and install
 
-Needs Rust 1.90 for the command line tool and 1.100 for the desktop app.
+There is no package yet. You need Rust 1.100 or newer, a C compiler, a Vulkan driver, and
+the libraries `libxcb` and `libxkbcommon` with their X11 part.
 
 ```sh
-cargo build --release -p bluezdualpair        # target/release/bluezdualpair
-cargo build --release -p bluezdualpair-gui    # target/release/bluezdualpair-gui
-cargo test -- --include-ignored               # needs mkntfs and ntfs-3g
+cargo build --release
+sudo packaging/install.sh            # to /usr/bin, with a menu entry
+sudo packaging/install.sh --remove   # takes it away again, your backups stay
+```
+
+The command line tool alone needs only Rust 1.90: `cargo build --release -p bluezdualpair`.
+
+To work on it:
+
+```sh
+cargo test -- --include-ignored      # needs mkntfs and ntfs-3g
+DEMO=differ cargo run --profile quick -p bluezdualpair-gui --features demo   # made-up devices
 ```
 
 ## License

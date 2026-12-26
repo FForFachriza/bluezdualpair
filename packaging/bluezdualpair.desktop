@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=BluezDualPair
+Comment=Use one Bluetooth pairing in both Windows and Linux
+Comment[id]=Pakai satu pairing Bluetooth di Windows dan Linux
+Exec=bluezdualpair-gui
+Icon=bluetooth
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=bluetooth;pairing;dual boot;windows;sync;
+StartupWMClass=bluezdualpair

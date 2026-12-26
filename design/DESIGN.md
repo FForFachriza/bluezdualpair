@@ -25,5 +25,10 @@ Design read: a desktop utility for people who dual boot Linux and Windows, in a 
 ## Notes for the build
 
 - The pairing order page also opens from "Show pairing order". In that case its text leaves out "No device is paired in both systems yet".
-- Not drawn yet: the partition picker (reuse the list from "Windows not found"), the backup limit menu, the delete confirmation, and narrow versions of the syncing and error states.
+- Syncing takes less than a second plus the time to type the password. So the syncing state is one heading with a loading indicator, not the drawn list of steps.
+- "Choose a folder" is gone from "Windows not found". Every connected NTFS partition is searched already.
+- "Sync at startup" is not in Settings until the boot service exists.
+- The partition and the backup limit are picked in a dialog with rows. Deleting a backup asks first.
+- Added in the build: a page for when the password was not given, and keys that are missing in Linux.
+- Content stops growing at 1200 px and stays centred, so large screens don't pull it apart.
 - Device names, addresses, dates and scan results in the design are samples, apart from Space Travel 2.

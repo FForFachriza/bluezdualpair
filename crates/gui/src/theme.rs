@@ -66,11 +66,52 @@ const ROLES: [(&str, ColorRole); 34] = [
     ("tertiary_container", ColorRole::TertiaryContainer),
 ];
 
+const FILE: &str = "dms-colors.json";
+
 const BRASS_DARK: &str = include_str!("brass-dark.json");
 const BRASS_LIGHT: &str = include_str!("brass-light.json");
 
+/// Tells `changed` every time the desktop writes a new theme. The thread sleeps until then.
+pub fn watch(changed: impl Fn() -> bool + Send + 'static) {
+    use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+    let Some(folder) = system_file().and_then(|file| Some(file.parent()?.to_owned())) else {
+        return;
+    };
+    let start = || {
+        let queue = inotify::init(CreateFlags::CLOEXEC)?;
+        inotify::add_watch(
+            &queue,
+            &folder,
+            WatchFlags::CLOSE_WRITE | WatchFlags::MOVED_TO,
+        )?;
+        rustix::io::Result::Ok(queue)
+    };
+    // Fails when the desktop has no such folder. Then there is nothing to follow.
+    let Ok(queue) = start() else { return };
+    std::thread::spawn(move || {
+        let mut buffer = [std::mem::MaybeUninit::uninit(); 1024];
+        let mut events = inotify::Reader::new(queue, &mut buffer);
+        while let Ok(event) = events.next() {
+            let ours = event
+                .file_name()
+                .is_some_and(|name| name.to_bytes() == FILE.as_bytes());
+            if ours && !changed() {
+                return;
+            }
+        }
+    });
+}
+
+/// The theme to use now, and whether it is the desktop's own.
+pub fn current(appearance: Appearance) -> (MaterialTheme, bool) {
+    match system() {
+        Some(theme) => (theme, true),
+        None => (brass(appearance), false),
+    }
+}
+
 /// The desktop's own theme, or `None` when there is no readable one.
-pub fn system() -> Option<MaterialTheme> {
+fn system() -> Option<MaterialTheme> {
     let file: Value = serde_json::from_slice(&std::fs::read(system_file()?).ok()?).ok()?;
     let appearance = match file["mode"].as_str()? {
         "light" => Appearance::Light,
@@ -83,7 +124,7 @@ pub fn system() -> Option<MaterialTheme> {
     from_roles(&file["colors"][name], appearance)
 }
 
-pub fn brass(appearance: Appearance) -> MaterialTheme {
+fn brass(appearance: Appearance) -> MaterialTheme {
     let text = match appearance {
         Appearance::Light => BRASS_LIGHT,
         Appearance::Dark => BRASS_DARK,
@@ -97,7 +138,7 @@ fn system_file() -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| Some(std::env::home_dir()?.join(".cache")))?;
-    Some(cache.join("DankMaterialShell/dms-colors.json"))
+    Some(cache.join("DankMaterialShell").join(FILE))
 }
 
 /// Needs every role: a mix of two themes could put unreadable text on a surface.
@@ -123,6 +164,9 @@ pub struct Palette {
     pub surface: Hsla,
     pub panel: Hsla,
     pub panel_hover: Hsla,
+    pub row: Hsla,
+    pub mark: Hsla,
+    pub error: Hsla,
     pub text: Hsla,
     pub text_soft: Hsla,
     pub selected: Hsla,
@@ -159,6 +203,9 @@ impl Palette {
             surface: role(ColorRole::Surface),
             panel: role(ColorRole::SurfaceContainer),
             panel_hover: role(ColorRole::SurfaceContainerHigh),
+            row: role(ColorRole::SurfaceContainerHigh),
+            mark: role(ColorRole::SurfaceContainerHighest),
+            error: role(ColorRole::Error),
             text: role(ColorRole::OnSurface),
             text_soft: role(ColorRole::OnSurfaceVariant),
             selected: role(ColorRole::SecondaryContainer),
